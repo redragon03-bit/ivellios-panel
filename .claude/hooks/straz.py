@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Strażnik agentów w repo home-assistant-bibice (hook PreToolUse Claude Code i GitHub
+Copilot CLI). Wzór: .claude/hooks/straz.py w repo Przepisy.
+
+Copilot czyta ten sam hook z .claude/settings.json, ale jego narzędzia mają inne nazwy
+i pola (powershell/command, view/path, apply_patch z tekstem łatki). Te same reguły
+stosujemy do obu: polecenia powłoki i ścieżki plików są wyciągane z obu formatów.
+
+Dostaje na stdin JSON z nazwą narzędzia i jego argumentami. Odpowiada:
+- deny  - polecenie niszczące albo dostęp do sekretów (secrets.yaml, .env, klucz panelu,
+          tokeny); agent musi zapytać Darka,
+- ask   - krok wymagający zgody Darka (Claude Code pyta człowieka): każda zmiana w live HA
+          (zapis, usługa, restart, exec_command), push, scalenie PR, wydanie panelu,
+          zmiana hooków, ustawień i ról agentów,
+- nic   - zwykła praca, przepuszczamy.
+
+Wzorce tekstowe chronią przed pomyłką, nie przed celowym obejściem.
+"""
+
+import json
+import posixpath
+import re
+import sys
+import urllib.parse
+
+# --- Sekrety ---------------------------------------------------------------------------
+# Nazwy plików z sekretami, także jako maska wyszukiwania (*.env, secrets*). Wyjątek:
+# przykłady (.env.example, secrets.example.yaml).
+SEKRET_NAZWA = (
+    r"(secrets?[\w.*?-]*\.ya?ml"  # secrets.yaml (HA), secrets.local.yaml, secrets_x.yaml, secrets*.yaml
+    r"|\.env(\.[\w-]+)*"  # .env, .env.local
+    r"|\.?ivellios_panel_key[\w.-]*"  # klucz prywatny panelu (tylko na HA)
+    r"|[\w.-]*\.(pem|key|p12|pfx)"  # klucze i certyfikaty
+    r"|id_(rsa|ed25519|ecdsa)[\w.-]*"
+    r"|[\w.-]*(token|credential)s?[\w.-]*\.(json|ya?ml|txt)"
+    r"|auth(_provider\.homeassistant)?"  # .storage/auth: konta i tokeny HA
+    r")"
+)
+PRZYKLAD = r"(\.example|\.sample|\.template)"
+# Plik sekretu jako ostatni człon ścieżki (dla narzędzi plikowych)
+PLIK_SEKRET = re.compile(r"(^|[/:])[*?]*" + SEKRET_NAZWA + r"[*?]*$", re.IGNORECASE)
+PLIK_PRZYKLAD = re.compile(PRZYKLAD + r"[^/]*$", re.IGNORECASE)
+# Nazwa sekretu w tekście polecenia albo argumentów narzędzia HA. Plik auth z .storage
+# liczymy tylko z katalogiem, żeby nie łapać zwykłego słowa „auth”.
+TEKST_SEKRET = re.compile(
+    r"(?<![\w-])(secrets?[\w.-]*\.ya?ml|\.env(\.[\w-]+)*|\.?ivellios_panel_key[\w.-]*"
+    r"|id_(rsa|ed25519|ecdsa)[\w.-]*|[\w.-]*\.(pem|p12|pfx)\b"
+    r"|[\w.-]*(token|credential)s?[\w.-]*\.(json|ya?ml|txt)"
+    r"|\.storage[/\\]+auth\w*)"
+    r"(?!\w)",
+    re.IGNORECASE,
+)
+# Przykład w dowolnym miejscu nazwy: .env.example, secrets.example.yaml
+TEKST_PRZYKLAD = re.compile(PRZYKLAD + r"[\w.-]*$", re.IGNORECASE)
+
+
+def tekst_ma_sekret(tekst):
+    """Czy tekst wymienia plik z sekretami (przykłady typu .env.example się nie liczą).
+    Sprawdzamy też postać po zdekodowaniu URL: exec_command w HA dostaje %2F zamiast /."""
+    warianty = {tekst, urllib.parse.unquote(tekst), urllib.parse.unquote(urllib.parse.unquote(tekst))}
+    return any(
+        not TEKST_PRZYKLAD.search(m.group(0))
+        for t in warianty
+        for m in TEKST_SEKRET.finditer(t)
+    )
+
+
+# --- Powłoka ---------------------------------------------------------------------------
+# `git push` jako podpolecenie, także z przełącznikami gita przed nim
+# (git -C <ścieżka> -c "<opcja>" --no-pager push). Słowo „push” w opisie commita
+# (git commit -m "push ...") to argument innego podpolecenia, więc się nie liczy.
+_ARG = r"""("[^"]*"|'[^']*'|\S+)"""
+# git albo git.exe z przełącznikami przed podpoleceniem (-C x, -c x, --git-dir x, --opcja=x)
+GIT = (
+    r"\bgit(\.exe)?(\s+(-[Cc]\s+" + _ARG
+    + r"|--(git-dir|work-tree|namespace|exec-path|config-env)\s+" + _ARG
+    + r"|--?[\w-]+(=" + _ARG + r")?))*\s+[\"']?"
+)
+GIT_PUSH = GIT + r"push\b"
+PUSH_NA_MAIN = GIT_PUSH + r"[^|;&\n]*\b(origin\s+)?(HEAD:)?(refs/heads/)?main\b"
+# Repo publiczne z zaszyfrowanym panelem: wydanie to push pliku .enc prosto na main
+PANEL_SCIEZKA = r"""["']?[^\s"';&|]*ivellios-panel[/\\]?["']?"""
+CD_PANEL = re.compile(r"(cd|Set-Location|sl|pushd)\s+" + PANEL_SCIEZKA, re.IGNORECASE)
+# -C (katalog repo) wielką literą; małe -c to opcja gita (np. credential.helper z GEMINI.md)
+C_PANEL = re.compile(r"\s-C\s+(?i:" + PANEL_SCIEZKA + r")\s")
+C_INNY = re.compile(r"\s-C\s+\S")
+CWD_PANEL = re.compile(r"(^|/)ivellios-panel/?$", re.IGNORECASE)
+
+# Polecenia, których agent nigdy nie uruchamia sam
+ZAKAZANE_BASH = [
+    (r"\brm\s+(-\S+\s+)*(-[a-zA-Z]*r|--recursive\b)", "rm -r usuwa całe katalogi bez kosza"),
+    (
+        GIT_PUSH + r"[^|;&\n]*(--force\b|--force-with-lease\b|\s-f\b|\s\+\S)",
+        "force push nadpisuje historię",
+    ),
+    (GIT + r"reset\s+--hard\b", "reset --hard kasuje niezapisaną pracę"),
+    (GIT + r"clean\s+-[a-zA-Z]*f", "git clean -f usuwa pliki"),
+    # -D wielką literą; -d (usuwa tylko scalone) przepuszczamy
+    (GIT + r"branch\s+((?-i:-D)\b|.*--delete\s+--force\b|.*--force\s+--delete\b)",
+     "usuwanie gałęzi bez sprawdzenia scalenia"),
+    (GIT + r"worktree\s+remove\b.*--force", "usuwanie worktree z niezapisaną pracą"),
+    (r"--no-verify\b", "pomijanie kontroli gita"),
+    (r"\b(printenv|env)\s*($|\||;|&)", "wypisywanie zmiennych środowiska (sekrety)"),
+    (r"\bset\s*($|\|)", "wypisywanie zmiennych środowiska (sekrety)"),
+    (
+        r"\b(Get-ChildItem|gci|dir|ls|Get-Item|gi|Get-Content|gc)\b[^|;&]*\benv:",
+        "wypisywanie zmiennych środowiska (sekrety)",
+    ),
+    (
+        r"\$env:\w*(token|key|secret|pass|auth|cred)|GetEnvironmentVariables?\b",
+        "odczyt zmiennej środowiska z sekretem",
+    ),
+    (
+        r"\b(Remove-Item|ri|rd|rmdir|del|erase)\b.*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b",
+        "rm -r usuwa całe katalogi bez kosza",
+    ),
+    (r"\b(rd|rmdir|del|erase)\b[^|;&\n]*\s/s\b", "rd /s i del /s usuwają całe katalogi"),
+]
+
+# Polecenia, które zawsze wymagają zgody Darka (Claude Code pyta człowieka)
+PYTAJ_BASH = [
+    (GIT_PUSH, "push wysyła zmiany do GitHuba"),
+    (r"\bgh\b[^|;&\n]*\spr\s+merge\b", "scalenie PR"),
+    # Wywołanie API może mieć zapytanie GraphQL w kilku liniach, więc tu nowa linia nie kończy
+    (r"\bgh\b[^|;&]*\sapi\b[^|;&]*(/merges?\b|mergePullRequest|AutoMerge)", "scalenie PR przez API"),
+    (r"\bivellios_panel_tool\.py\b[^|;&\n]*\bkeygen\b", "nowy klucz panelu (stary .enc przestanie działać)"),
+    # Zapis do hooków, ustawień i ról agentów (albo całego .claude): polecenie zapisujące
+    # przed ścieżką.
+    (
+        r"(>|\btee\b|\bcp\b|\bmv\b|\bln\b|\brm\b|\bsed\b[^|;&\n]*\s-i|\bperl\b[^|;&\n]*\s-i|"
+        r"\bSet-Content\b|\bAdd-Content\b|\bOut-File\b|\bCopy-Item\b|\bMove-Item\b|"
+        r"\bRename-Item\b|\bNew-Item\b|\bRemove-Item\b|\bdel\b|\bcopy\b|\bcpi\b|\bmove\b|\bmi\b|"
+        r"\bren\b|\brni\b|\bni\b|\bsc\b|\bac\b|\bpatch\b|\btar\b|\bunzip\b|"
+        r"\bgit(\.exe)?\b[^|;&\n]*\s(checkout|restore|apply|mv|rm)\b)"
+        r"[^|;&\n]*(\.claude([/\\]+(hooks|agents|skills|settings|commands|rules)|(?=[\"'\s]|$))"
+        r"|\b(CLAUDE|GEMINI)\.md\b|\.git[/\\]+(config|hooks)\b"
+        r"|\.github[/\\]+(workflows|hooks|copilot-instructions\.md)\b|\.gemini[/\\])",
+        "zmiana zasad agentów (hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, CI, konfiguracja gita)",
+    ),
+    # git config zapisuje .git/config (np. alias albo core.hooksPath); odczyt przepuszczamy
+    (
+        GIT + r"config\b"
+        r"(?!(\s+--(global|local|system|show-origin|show-scope))*\s+(--get\b|--get-all\b|--get-regexp\b|--list\b|-l\b|get\b|list\b))",
+        "git config zmienia konfigurację repozytorium",
+    ),
+]
+
+# Narzędzia powłoki: Claude Code (Bash, PowerShell) i Copilot (powershell/bash; write_*
+# wpisuje tekst do już otwartej powłoki, więc to też polecenie)
+POWLOKI = {"Bash", "PowerShell", "powershell", "bash", "write_powershell", "write_bash"}
+# Narzędzia plikowe: Claude Code (Read/Edit/Write/Grep/Glob/NotebookEdit) i Copilot
+# (view/edit/create, apply_patch, wyszukiwanie rg/grep/glob)
+PLIKOWE = {
+    "Read", "Edit", "Write", "Grep", "Glob", "NotebookEdit",
+    "view", "edit", "create", "apply_patch", "rg", "grep", "glob",
+}
+ZAPISUJACE = {"Edit", "Write", "NotebookEdit", "edit", "create", "apply_patch"}
+# Zasady agentów: hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, CI oraz
+# konfiguracja i hooki gita (alias albo core.hooksPath mogą obejść strażnika).
+PLIK_CHRONIONY = re.compile(
+    r"(^|[/:])(\.claude/+(hooks/|agents/|skills/|commands/|rules/|settings[^/]*\.json$)"
+    r"|CLAUDE\.md$|GEMINI\.md$|\.gemini/"
+    r"|\.github/+(workflows/|hooks/|copilot-instructions\.md$)"
+    r"|\.git/+(config$|hooks/|worktrees/[^/]+/config$))",
+    re.IGNORECASE,
+)
+LATKA_PLIK = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): *(.+?)\s*$", re.M)
+
+# --- Home Assistant i GitHub (MCP) ------------------------------------------------------
+# Claude Code: mcp__serwer__ha_x, Copilot: serwer-ha_x. Bez pytania przechodzą tylko
+# narzędzia do odczytu; każde inne wymaga zgody Darka.
+HA_NARZEDZIE = re.compile(r"(__|-)ha_\w+$", re.IGNORECASE)
+HA_ODCZYT = re.compile(
+    r"(__|-)ha_(get_\w+|search|list_\w+|config_get_\w+"
+    r"|config_list_\w+|eval_template)$",
+    re.IGNORECASE,
+)
+# Kroki o szczególnej wadze: osobny opis, żeby Darek wiedział, na co się zgadza
+HA_OPISY = [
+    (re.compile(r"(__|-)ha_restart$", re.I), "restart Home Assistanta"),
+    (re.compile(r"(__|-)ha_reload_core$", re.I), "przeładowanie konfiguracji HA"),
+    (
+        re.compile(r"(__|-)ha_manage_app$", re.I),
+        "dodatek HA (np. exec_command w configuratorze = dowolne polecenie na HA)",
+    ),
+    (re.compile(r"(__|-)ha_manage_(updates|backup)$", re.I), "aktualizacja lub kopia HA"),
+    (
+        re.compile(r"(__|-)ha_config_(set|delete)_dashboard_resource$", re.I),
+        "zasób dashboardu (wydanie panelu: ?v=<sha> w loaderze)",
+    ),
+    (re.compile(r"(__|-)ha_(remove|config_remove|config_delete)_\w+$", re.I), "usuwanie w HA"),
+]
+MERGE_MCP = re.compile(r"(__|-)merge_pull_request$", re.IGNORECASE)
+# Zapis do GitHuba przez MCP (z pominięciem gita i tego hooka dla powłoki)
+GITHUB_ZAPIS_MCP = re.compile(
+    r"(__|-)(push_files|create_or_update_file|delete_file|create_branch"
+    r"|update_pull_request_branch)$",
+    re.IGNORECASE,
+)
+
+
+def wydanie_panelu(polecenie, cwd):
+    """Czy to sam push na main w ivellios-panel (wydanie .enc), bez doklejonych poleceń.
+    Dopuszczamy: [cd <ivellios-panel> && ] git [-C <ivellios-panel>] push ... main,
+    albo sam push, gdy powłoka już stoi w ivellios-panel."""
+    if re.search(r"[|`]|\$\(", polecenie):
+        return False
+    czesci = [c.strip() for c in re.split(r"&&|;|\n", polecenie) if c.strip()]
+    w_panelu = bool(CWD_PANEL.search(cwd.replace("\\", "/").rstrip()))
+    push = False
+    for c in czesci:
+        if CD_PANEL.fullmatch(c):
+            w_panelu = True
+        elif not push and re.search(PUSH_NA_MAIN, c, re.IGNORECASE):
+            if C_PANEL.search(c + " "):
+                push = True
+            elif w_panelu and not C_INNY.search(c):
+                push = True
+            else:
+                return False
+        else:
+            return False
+    return push
+
+
+def odpowiedz(decyzja, powod):
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": decyzja,
+                    "permissionDecisionReason": powod,
+                }
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def sciezki(narzedzie, wejscie):
+    """Wszystkie ścieżki plików z argumentów narzędzia (Claude Code i Copilot)."""
+    if isinstance(wejscie, str):  # apply_patch Copilota dostaje sam tekst łatki
+        return LATKA_PLIK.findall(wejscie)
+    wynik = []
+    # W Grep/rg/grep `pattern` to szukany tekst, nie ścieżka - liczy się tylko w Glob
+    klucze = ("file_path", "notebook_path", "path", "glob")
+    if narzedzie in ("Glob", "glob"):
+        klucze += ("pattern",)
+    for klucz in klucze:
+        if isinstance(wejscie.get(klucz), str):
+            wynik.append(wejscie[klucz])
+    for klucz in ("paths", "file_paths"):
+        if isinstance(wejscie.get(klucz), list):
+            wynik += [s for s in wejscie[klucz] if isinstance(s, str)]
+    for klucz in ("input", "patch"):
+        if isinstance(wejscie.get(klucz), str):
+            wynik += LATKA_PLIK.findall(wejscie[klucz])
+    return wynik
+
+
+def normuj(sciezka):
+    """Ścieżka w jednej postaci: / zamiast \\, bez ./ i ../, bez końcowych kropek i spacji
+    w członach (Windows je obcina) i bez strumienia NTFS (plik::$DATA)."""
+    s = sciezka.replace("\\", "/").strip()
+    # Litera dysku osobno: C:secrets.yaml to plik względem bieżącego katalogu dysku C
+    dysk = ""
+    m = re.match(r"^([A-Za-z]:)(.*)$", s)
+    if m:
+        dysk, s = m.group(1), m.group(2)
+    # Najpierw strumień NTFS (plik::$DATA, plik:x), potem końcowe kropki i spacje
+    s = re.sub(r"(?<=[^/]):[^/]*$", "", s)
+    czlony = [c.rstrip(". ") or c for c in s.split("/")]
+    s = posixpath.normpath("/".join(czlony)) if s else s
+    return dysk + s
+
+
+def to_sekret(sciezka):
+    if PLIK_PRZYKLAD.search(sciezka):
+        return False
+    if PLIK_SEKRET.search(sciezka):
+        # „auth” liczy się tylko w katalogu .storage HA
+        nazwa = sciezka.rsplit("/", 1)[-1].lower()
+        if nazwa.startswith("auth") and "/.storage/" not in "/" + sciezka.lower():
+            return False
+        return True
+    return False
+
+
+def sprawdz(dane):
+    """Zwraca (decyzja, powód) albo None, gdy przepuszczamy."""
+    narzedzie = dane.get("tool_name") or dane.get("toolName") or ""
+    wejscie = dane.get("tool_input") or dane.get("toolArgs") or {}
+    if isinstance(wejscie, str) and wejscie.lstrip().startswith("{"):
+        try:  # argumenty jako tekst JSON zamiast obiektu
+            wejscie = json.loads(wejscie)
+        except ValueError:
+            pass
+    if not isinstance(wejscie, (dict, str)):
+        # Nieznany kształt argumentów: dla narzędzi, które pilnujemy, nie zgadujemy
+        if narzedzie in POWLOKI or narzedzie in PLIKOWE or HA_NARZEDZIE.search(narzedzie):
+            return "deny", "Nieczytelne argumenty narzędzia - strażnik blokuje."
+        wejscie = {}
+    cwd = str(dane.get("cwd") or "")
+
+    if narzedzie in POWLOKI:
+        polecenie = ""
+        if isinstance(wejscie, dict):
+            polecenie = str(wejscie.get("command") or wejscie.get("input") or "")
+        if tekst_ma_sekret(polecenie):
+            return (
+                "deny",
+                "Zablokowane: polecenie dotyka pliku z sekretami (secrets.yaml, .env, klucz "
+                "panelu, tokeny). Nie czytamy ich i nie zmieniamy - zapytaj Darka.",
+            )
+        for wzor, powod in ZAKAZANE_BASH:
+            if re.search(wzor, polecenie, re.IGNORECASE):
+                return "deny", f"Zablokowane: {powod}. Zapytaj Darka albo zrób to inaczej."
+        if re.search(PUSH_NA_MAIN, polecenie, re.IGNORECASE):
+            if wydanie_panelu(polecenie, cwd):
+                return (
+                    "ask",
+                    "Wydanie panelu: push na main w publicznym ivellios-panel. Wymaga zgody "
+                    "Darka; w commicie ma być wyłącznie ivellios-panel-v3.enc.",
+                )
+            return (
+                "deny",
+                "Zablokowane: push prosto na main - zmiany idą przez PR. Zapytaj Darka.",
+            )
+        for wzor, powod in PYTAJ_BASH:
+            if re.search(wzor, polecenie, re.IGNORECASE):
+                return "ask", f"Wymaga zgody Darka: {powod}."
+        return None
+
+    if narzedzie in PLIKOWE:
+        lista = [normuj(s) for s in sciezki(narzedzie, wejscie)]
+        for sciezka in lista:
+            if to_sekret(sciezka):
+                return (
+                    "deny",
+                    "Plik z sekretami (secrets.yaml, .env, klucz panelu, tokeny) - nie "
+                    "czytamy go i nie zmieniamy.",
+                )
+        if narzedzie in ZAPISUJACE:
+            for sciezka in lista:
+                if PLIK_CHRONIONY.search(sciezka):
+                    return (
+                        "ask",
+                        "Zmiana hooków, ustawień, ról agentów albo CI wymaga zgody Darka.",
+                    )
+        return None
+
+    if MERGE_MCP.search(narzedzie):
+        return "ask", "Scalenie PR wymaga zgody Darka."
+    if GITHUB_ZAPIS_MCP.search(narzedzie):
+        return "ask", "Zapis do GitHuba przez MCP (z pominięciem gita) wymaga zgody Darka."
+
+    if HA_NARZEDZIE.search(narzedzie):
+        try:
+            tekst = json.dumps(wejscie, ensure_ascii=False)
+        except (TypeError, ValueError):
+            tekst = str(wejscie)
+        if tekst_ma_sekret(tekst):
+            return (
+                "deny",
+                "Zablokowane: wywołanie HA dotyka pliku z sekretami (secrets.yaml, klucz "
+                "panelu, .storage/auth). Zapytaj Darka.",
+            )
+        if HA_ODCZYT.search(narzedzie):
+            return None
+        for wzor, opis in HA_OPISY:
+            if wzor.search(narzedzie):
+                return "ask", f"Zmiana w live Home Assistant wymaga zgody Darka: {opis}."
+        return "ask", "Zmiana w live Home Assistant wymaga zgody Darka."
+
+    return None
+
+
+def main():
+    # Na Windowsie domyślne kodowanie konsoli to nie UTF-8: polskie znaki w odpowiedzi
+    # i ścieżki w wejściu by się psuły
+    for strumien in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(strumien, "reconfigure"):
+            strumien.reconfigure(encoding="utf-8")
+    try:
+        dane = json.load(sys.stdin)
+    except ValueError:
+        # Nie wiemy, o co agent prosi - blokujemy (fail-closed)
+        print("straz: nieczytelne wejście hooka, blokuję", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(dane, dict):
+        print("straz: nieczytelne wejście hooka, blokuję", file=sys.stderr)
+        sys.exit(2)
+    wynik = sprawdz(dane)
+    if wynik:
+        odpowiedz(*wynik)
+
+
+if __name__ == "__main__":
+    main()

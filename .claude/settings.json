@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(**/secrets.yaml)",
+      "Read(**/secrets.yml)",
+      "Read(**/.env)",
+      "Read(**/.env.local)",
+      "Read(**/.ivellios_panel_key*)",
+      "Edit(**/secrets.yaml)",
+      "Edit(**/secrets.yml)",
+      "Edit(**/.env)",
+      "Edit(**/.ivellios_panel_key*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Read|Edit|Write|Grep|Glob|NotebookEdit|mcp__.*|powershell|bash|write_powershell|write_bash|view|edit|create|apply_patch|rg|grep|glob|.*-merge_pull_request|.*-ha_.*|.*-push_files|.*-create_or_update_file|.*-delete_file|.*-create_branch|.*-update_pull_request_branch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -c \"import os,sys,subprocess,runpy;sys.excepthook=lambda t,v,b:(print('straz: nie da sie uruchomic straznika, blokuje:',repr(v),file=sys.stderr,flush=True),os._exit(2));d=os.environ.get('CLAUDE_PROJECT_DIR') or subprocess.run(['git','rev-parse','--show-toplevel'],capture_output=True,text=True,encoding='utf-8',check=True).stdout.strip();p=os.path.join(d,'.claude','hooks','straz.py');sys.argv=[p];runpy.run_path(p,run_name='__main__')\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
