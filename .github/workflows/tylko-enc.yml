@@ -1,0 +1,45 @@
+# Repo jest publiczne: wolno w nim trzymać tylko zaszyfrowany panel i pliki zasad.
+# Czerwony znaczek = w repo jest plik, którego tu być nie może, albo .enc nie jest zaszyfrowany.
+name: Tylko zaszyfrowany panel
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pliki:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dozwolone pliki
+        run: |
+          niedozwolone=$(git ls-files | grep -v -E '^(ivellios-panel-v3\.enc|README\.md|GEMINI\.md|CLAUDE\.md|\.claude/(settings\.json|hooks/(straz|test_straz)\.py)|\.github/workflows/tylko-enc\.yml)$' || true)
+          if [ -n "$niedozwolone" ]; then
+            echo "::error::Pliki, których nie może być w publicznym repo:"
+            echo "$niedozwolone"
+            exit 1
+          fi
+      - name: Panel zaszyfrowany
+        run: |
+          naglowek=$(head -c 4 ivellios-panel-v3.enc)
+          if [ "$naglowek" != "IVP1" ]; then
+            echo "::error::ivellios-panel-v3.enc nie zaczyna się od IVP1 (nie jest zaszyfrowany?)"
+            exit 1
+          fi
+          if grep -a -q -E 'customElements\.define|LitElement|ivellios-panel-v3\.js' ivellios-panel-v3.enc; then
+            echo "::error::ivellios-panel-v3.enc zawiera jawny kod panelu"
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Testy strażnika agentów
+        run: |
+          pip install pytest
+          python -m pytest -q -p no:cacheprovider .claude/hooks
