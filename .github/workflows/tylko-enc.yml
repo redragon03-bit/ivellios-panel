@@ -1,10 +1,13 @@
 # Repo jest publiczne: wolno w nim trzymać tylko zaszyfrowany panel i pliki zasad.
-# Czerwony znaczek = w repo jest plik, którego tu być nie może, albo .enc nie jest zaszyfrowany.
+# Czerwony znaczek w jobie „pliki” = w repo jest coś, czego tu być nie może, albo .enc nie
+# wygląda na zaszyfrowany. Działa dla każdej gałęzi i tagu, bo push na dowolną gałąź jest
+# od razu publiczny.
 name: Tylko zaszyfrowany panel
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
+    tags: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -17,29 +20,70 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Dozwolone pliki
+      - name: Dozwolone pliki i zaszyfrowany panel
+        shell: python
         run: |
-          niedozwolone=$(git ls-files | grep -v -E '^(ivellios-panel-v3\.enc|README\.md|GEMINI\.md|CLAUDE\.md|\.claude/(settings\.json|hooks/(straz|test_straz)\.py)|\.github/workflows/tylko-enc\.yml)$' || true)
-          if [ -n "$niedozwolone" ]; then
-            echo "::error::Pliki, których nie może być w publicznym repo:"
-            echo "$niedozwolone"
-            exit 1
-          fi
-      - name: Panel zaszyfrowany
-        run: |
-          naglowek=$(head -c 4 ivellios-panel-v3.enc)
-          if [ "$naglowek" != "IVP1" ]; then
-            echo "::error::ivellios-panel-v3.enc nie zaczyna się od IVP1 (nie jest zaszyfrowany?)"
-            exit 1
-          fi
-          if grep -a -q -E 'customElements\.define|LitElement|ivellios-panel-v3\.js' ivellios-panel-v3.enc; then
-            echo "::error::ivellios-panel-v3.enc zawiera jawny kod panelu"
-            exit 1
-          fi
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Testy strażnika agentów
-        run: |
-          pip install pytest
-          python -m pytest -q -p no:cacheprovider .claude/hooks
+          import math, re, subprocess, sys
+          from collections import Counter
+
+          DOZWOLONE = {
+              "ivellios-panel-v3.enc", "README.md", "GEMINI.md", "CLAUDE.md",
+              ".claude/settings.json", ".claude/hooks/straz.py", ".claude/hooks/test_straz.py",
+              ".github/workflows/tylko-enc.yml",
+          }
+          bledy = []
+          # -s: tryb obiektu (symlink 120000 jest niedozwolony), -z: nazwy bez cytowania
+          wpisy = subprocess.run(["git", "ls-files", "-s", "-z"], check=True,
+                                 capture_output=True).stdout.decode("utf-8").split("\0")
+          for w in filter(None, wpisy):
+              meta, sciezka = w.split("\t", 1)
+              tryb = meta.split()[0]
+              if sciezka not in DOZWOLONE:
+                  bledy.append(f"niedozwolony plik: {sciezka}")
+              elif tryb not in ("100644", "100755"):
+                  bledy.append(f"niedozwolony typ wpisu {tryb}: {sciezka}")
+
+          try:
+              dane = open("ivellios-panel-v3.enc", "rb").read()
+          except OSError:
+              bledy.append("brak ivellios-panel-v3.enc")
+              dane = None
+          if dane is not None:
+              tresc = dane[4:]
+              licz = Counter(tresc)
+              entropia = -sum(n / len(tresc) * math.log2(n / len(tresc)) for n in licz.values()) if tresc else 0
+              drukowalne = sum(1 for b in tresc if 32 <= b < 127 or b in (9, 10, 13)) / max(len(tresc), 1)
+              if not dane.startswith(b"IVP1"):
+                  bledy.append(".enc nie zaczyna się od IVP1")
+              if len(dane) < 10_000:
+                  bledy.append(f".enc za mały ({len(dane)} B)")
+              # szyfrogram: prawie 8 bitów na bajt i ok. 37% bajtów drukowalnych
+              if entropia < 7.9 or drukowalne > 0.5:
+                  bledy.append(f".enc nie wygląda na zaszyfrowany (entropia {entropia:.2f}, drukowalne {drukowalne:.0%})")
+              if re.search(rb"customElements|LitElement|ivellios-panel-v3\.js|\x89PNG|RIFF....WEBP|sourceMappingURL", dane):
+                  bledy.append(".enc zawiera jawny kod albo obraz")
+              # spakowany jawny plik ma wysoką entropię, ale zdradza go nagłówek gzip/zip
+              if tresc[:2] == b"\x1f\x8b" or tresc[:4] == b"PK\x03\x04" or dane[:2] == b"\x1f\x8b":
+                  bledy.append(".enc to spakowany (nie zaszyfrowany) plik")
+
+          # Pliki zasad: bez obrazów i długich bloków base64 (np. rzut domu)
+          for md in ("README.md", "GEMINI.md", "CLAUDE.md"):
+              try:
+                  t = open(md, encoding="utf-8").read()
+              except OSError:
+                  continue
+              if re.search(r"[A-Za-z0-9+/=]{200,}", t) or "data:image" in t:
+                  bledy.append(f"{md}: blok base64 albo obraz")
+
+          for b in bledy:
+              print(f"::error::{b}")
+          sys.exit(1 if bledy else 0)
+
+  straz:
+    # Osobno, żeby czerwony znaczek przy wydaniu .enc znaczył wyciek, a nie test hooka
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Testy strażnika agentów (bez pobierania pakietów)
+        run: python3 .claude/hooks/test_straz.py

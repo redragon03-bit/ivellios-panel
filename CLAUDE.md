@@ -8,8 +8,9 @@ pliki zasad. Źródło panelu, testy, procedura wdrożenia i zespół agentów s
 „Panel: polecenia Darka”). Pracuj z tamtego repo; tu tylko kopiujesz gotowy `.enc`.
 
 - **Wydanie panelu** to commit z samym `ivellios-panel-v3.enc` i push prosto na `main`. Tylko na
-  polecenie Darka („wdróż panel”) i po jego „OK” dla `git status` oraz `git show --stat HEAD`
-  (ma być jeden plik `.enc`). Hook strażnika pyta wtedy o zgodę; push `main` doklejony do
+  polecenie Darka („wdróż panel”) i po jego „OK” dla `git status` oraz
+  `git diff --stat origin/main..HEAD` (wszystkie niewypchnięte commity razem: ma być jeden plik
+  `.enc`). Hook strażnika pyta wtedy o zgodę; push `main` doklejony do
   innych poleceń blokuje.
 - **Każda inna zmiana** (README, GEMINI.md, CLAUDE.md, `.claude/`, `.github/`) idzie przez
   gałąź i PR, a scala ją Darek. Recenzja: `agy` przez `hc`, a przy zmianie hooka, ustawień albo
@@ -18,7 +19,8 @@ pliki zasad. Źródło panelu, testy, procedura wdrożenia i zespół agentów s
 - **Nigdy** nie dodawaj tu jawnego `.js`, `.map`, źródeł, zrzutów, plików `.b64` (rzut domu),
   tokenów, adresów ani nazw domowników. CI (`.github/workflows/tylko-enc.yml`) zaczerwieni się,
   gdy w repo pojawi się inny plik albo `.enc` nie będzie zaszyfrowany (nagłówek `IVP1`). Czerwony
-  znaczek po wydaniu = natychmiast powiedz Darkowi.
+  znaczek po wydaniu = natychmiast powiedz Darkowi. Blokada działa dla każdej gałęzi i tagu, bo
+  push na dowolną gałąź jest od razu publiczny; testy hooka są w osobnym jobie `straz`.
 - Nie czytaj i nie generuj klucza panelu (`.ivellios_panel_key.json` jest tylko na HA).
 
 ## Hook strażnika
@@ -26,4 +28,6 @@ pliki zasad. Źródło panelu, testy, procedura wdrożenia i zespół agentów s
 `.claude/hooks/straz.py`, `test_straz.py` i `.claude/settings.json` to **kopia** plików z repo
 `home-assistant-bibice`. Zmieniaj je tam (PR z testami), a tu kopiuj bez zmian; CI tego repo
 uruchamia te same testy. Hook blokuje sekrety i polecenia niszczące, a pyta Darka o push,
-scalenie PR, narzędzia HA poza odczytem i zmianę zasad agentów.
+scalenie PR, narzędzia HA poza odczytem i zmianę zasad agentów. Nie sprawdza treści
+zapisywanych plików (np. nowy `panel.js`): to łapie dopiero CI, więc przed każdym commitem
+patrz w `git status`.
