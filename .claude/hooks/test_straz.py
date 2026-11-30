@@ -531,6 +531,191 @@ def test_hook_nieczytelne_wejscie_blokuje():
     assert _hook("[1, 2]").returncode == 2
 
 
+# --- audyt 30.11.2026: luki zgłoszone przez agy i Copilota ------------------------------
+
+
+def test_klucz_key_w_poleceniu():
+    assert bash("cat certs/server.key") == "deny"
+    assert bash("type C:\\x\\prywatny.key") == "deny"
+    # metoda .keys() i słowo key w kodzie to nie plik
+    assert bash("python3 -c \"print(dict(a=1).keys())\"") is None
+    assert bash("grep -n hotkey panel/v3/src/panel.js") is None
+
+
+def test_storage_z_haslami_integracji():
+    for s in ["/config/.storage/core.config_entries", "/config/.storage/cloud",
+              "/config/.storage/application_credentials"]:
+        assert decyzja("Read", {"file_path": s}) == "deny", s
+        assert bash("cat " + s) == "deny", s
+    # te same nazwy poza .storage to zwykłe pliki
+    assert decyzja("Read", {"file_path": "dokumenty/cloud"}) is None
+    assert decyzja("Read", {"file_path": "analizy/core.config_entries"}) is None
+
+
+def test_flagi_po_sciezce_i_dlugie():
+    for cmd in [
+        "rm build -rf",
+        "rm panel/v3/dist --recursive",
+        "git push -uf origin feature/x",
+        "git push origin feature/x -f",
+        "git clean --force -d",
+        "git clean -d -f",
+    ]:
+        assert bash(cmd) == "deny", cmd
+    for cmd in ["rm plik.txt", "git push -u origin feature/x", "git clean -n", "git push --follow-tags origin feature/x"]:
+        assert bash(cmd) != "deny", cmd
+
+
+def test_zmienne_srodowiska_inaczej():
+    for cmd in [
+        "env -0",
+        "env -u X",
+        "printenv HOME",
+        "cmd /c set",
+        "set > zmienne.txt",
+        "python -c \"import os; print(os.environ)\"",
+        "python -c \"import os; [print(k) for k in os.environ.items()]\"",
+        "node -e \"console.log(process.env)\"",
+    ]:
+        assert bash(cmd) == "deny", cmd
+    # uruchomienie z ustawioną zmienną i odczyt jednej zmiennej to nie wypisywanie wszystkich
+    assert bash("env NODE_ENV=test npm test") is None
+    assert bash("python -c \"import os; print(os.environ.get('CLAUDE_PROJECT_DIR'))\"") is None
+
+
+def test_zapis_zasad_przez_interpreter_pyta():
+    for cmd in [
+        "python -c \"open('.claude/hooks/straz.py','w').write('')\"",
+        "python3 -c \"import pathlib; pathlib.Path('.claude/settings.json').write_text('{}')\"",
+        "node -e \"require('fs').writeFileSync('.claude/agents/audytor.md','')\"",
+        "[IO.File]::WriteAllText('.claude/hooks/straz.py', '')",
+        "cp x.json .claude/agy-autor.json",
+    ]:
+        assert bash(cmd) == "ask", cmd
+    assert decyzja("Write", {"file_path": ".claude/agy-autor.json", "content": "{}"}) == "ask"
+    assert decyzja("edit", {"path": "C:/r/.claude/agy-autor.json"}) == "ask"
+    # odczyt wzoru do pliku tymczasowego (Rotacja autora) nie pyta
+    assert bash("sed \"s#<WORKTREE>#C:/w#g\" .claude/agy-autor.json > C:/Users/x/Temp/a/agy-autor.json") is None
+    # zwykły skrypt w Pythonie bez zasad agentów
+    assert bash("python -c \"open('wynik.txt','w').write('x')\"") is None
+
+
+def test_copilot_old_str_moze_usunac_wyciek():
+    klucz = "gsk_" + _X
+    assert decyzja("edit", {"path": "x.md", "old_str": klucz, "new_str": ""}) is None
+    assert decyzja("edit", {"path": "x.md", "old_str": "", "new_str": klucz}) == "deny"
+
+
+def test_publiczne_ivellios_panel_tylko_enc():
+    panel = "C:/projekty/ivellios-panel"
+    # plik .enc bez pytania
+    assert bash("cp panel/v3/dist/ivellios-panel-v3.enc " + panel + "/ivellios-panel-v3.enc") is None
+    assert bash("git -C " + panel + " add ivellios-panel-v3.enc") is None
+    assert bash("git add ivellios-panel-v3.enc", cwd=panel) is None
+    assert bash("cd " + panel + " && git add ivellios-panel-v3.enc && git commit -m \"Panel\"") is None
+    assert decyzja("Write", {"file_path": panel + "/ivellios-panel-v3.enc", "content": "x"}) is None
+    # wszystko inne pyta
+    for cmd in [
+        "cp panel/v3/dist/ivellios-panel-v3.js " + panel + "/",
+        "cp panel/v3/dist/ivellios-panel-v3.js " + panel + "/ivellios-panel-v3.js",
+        "Copy-Item panel/v3/src -Destination C:\\projekty\\ivellios-panel\\src -Recurse",
+        "git -C " + panel + " add .",
+        "git -C " + panel + " add -A",
+        "git -C " + panel + " add ivellios-panel-v3.enc ivellios-panel-v3.js",
+        "git -C " + panel + " commit -am \"x\"",
+        "cd " + panel + " && git add src",
+    ]:
+        assert bash(cmd) == "ask", cmd
+    assert bash("git add README.md", cwd=panel) == "ask"
+    assert decyzja("Write", {"file_path": panel + "/ivellios-panel-v3.js", "content": "x"}) == "ask"
+    assert decyzja("create", {"path": "C:\\projekty\\ivellios-panel\\src\\a.js", "file_text": "x"}) == "ask"
+    # w tym repo dist/ivellios-panel-v3.js i zwykły git add nie pytają
+    assert decyzja("Write", {"file_path": "panel/v3/dist/ivellios-panel-v3.js", "content": "x"}) is None
+    assert bash("git add panel/v3/dist/ivellios-panel-v3.js", cwd="C:/projekty/home-assistant-bibice") is None
+    assert bash("git commit -am \"x\"", cwd="C:/projekty/home-assistant-bibice") is None
+
+
+# (test ról agentów pominięty: to repo nie ma .claude/agents)
+
+
+# --- recenzja agy i Copilota: fałszywe blokady i obejścia ---------------------------------
+_PANEL = "C:/projekty/ivellios-panel"
+
+
+def test_zwykla_praca_nie_jest_blokowana():
+    for cmd in [
+        "python3 -c \"import json; json.load(open('.claude/settings.json', encoding='utf-8'))\"",
+        "cd env && npm test",
+        "python -m venv env",
+        "grep printenv .claude/hooks/straz.py",
+        "jq '.key' panel/v3/package.json",
+        "python3 -c \"print(item.key)\"",
+        "cat server.key.example",
+        "rm -Force plik.txt",
+        "rm -Verbose plik.txt",
+        "del tmp.txt && grep -r foo panel/v3/src",
+        "grep \"=>\" CLAUDE.md",
+        "cp panel/v3/dist/ivellios-panel-v3.enc " + _PANEL + "/ 2>/dev/null",
+        "cp panel/v3/dist/ivellios-panel-v3.enc \"C:/Moje projekty/ivellios-panel/\"",
+        "Copy-Item panel/v3/dist/ivellios-panel-v3.enc C:\\projekty\\ivellios-panel\\",
+        "git -C " + _PANEL + " commit -m \"Aktualizacja -a\"",
+        "git add panel/v3/src/a.js && cd " + _PANEL + " && git add ivellios-panel-v3.enc",
+    ]:
+        assert bash(cmd) is None, cmd
+    assert bash("git -C C:/projekty/home-assistant-bibice add panel/v3/src/a.js", cwd=_PANEL) is None
+    # gałąź z „main” w nazwie to zwykły push (pyta), nie push na main
+    assert bash("git push -u origin feature/main-menu") == "ask"
+    assert bash("git push origin fix-main") == "ask"
+    assert bash("git push origin HEAD:main") == "deny"
+    assert bash("git push origin refs/heads/main") == "deny"
+
+
+def test_obejscia_ivellios_panel_pytaja():
+    for cmd, cwd in [
+        ("cd " + _PANEL + " && cp ../home-assistant-bibice/panel/v3/dist/ivellios-panel-v3.js .", None),
+        ("cd " + _PANEL + " && echo x > ivellios-panel-v3.js", None),
+        ("cp ../home-assistant-bibice/panel/v3/dist/ivellios-panel-v3.js .", _PANEL),
+        ("cp ../home-assistant-bibice/panel/v3/dist/ivellios-panel-v3.js .", _PANEL + "/src"),
+        ("node -e \"require('fs').writeFileSync('" + _PANEL + "/a.js','x')\"", None),
+        ("python3 -c \"from pathlib import Path; Path('" + _PANEL + "/a.js').write_text('x')\"", None),
+        ("cat panel/v3/dist/ivellios-panel-v3.js>" + _PANEL + "/ivellios-panel-v3.js", None),
+        ("git -C " + _PANEL + " commit -m x ivellios-panel-v3.js", None),
+        ("git -C " + _PANEL + " commit -m x .", None),
+        ("git -C " + _PANEL + " commit --only src/a.js -m x", None),
+        ("git commit -m x -- src/a.js", _PANEL),
+    ]:
+        assert bash(cmd, cwd=cwd) == "ask", (cmd, cwd)
+    assert decyzja("Write", {"file_path": "ivellios-panel-v3.js", "content": "x"}, cwd=_PANEL) == "ask"
+    assert decyzja("Write", {"file_path": "ivellios-panel-v3.enc", "content": "x"}, cwd=_PANEL) is None
+
+
+def test_obejscia_zasad_agentow_pytaja():
+    for cmd in [
+        "python3 -c \"import pathlib\npathlib.Path('.claude/hooks/straz.py').write_text('')\"",
+        "python3 -Ic \"open('.claude/hooks/straz.py','w').write('')\"",
+        "python3 - <<'EOF'\nopen('.claude/hooks/straz.py','w').write('')\nEOF",
+        "node --eval \"require('fs').writeFileSync('CLAUDE.md','')\"",
+        "echo x>CLAUDE.md",
+        "cp x .git/worktrees/w1/config",
+    ]:
+        assert bash(cmd) == "ask", cmd
+
+
+def test_obejscia_zmiennych_srodowiska():
+    for cmd in [
+        "env --unset=HOME",
+        "bash -c \"env\"",
+        "set; echo ok",
+        "cmd /c \"set\"",
+        "python -c \"import os; d = os.environ; print(d)\"",
+        "python -c \"import os; print(os.environ['GH_TOKEN'])\"",
+        "echo ${env:GITHUB_TOKEN}",
+        "cmd /c rd/s /q panel",
+    ]:
+        assert bash(cmd) == "deny", cmd
+    assert decyzja("Read", {"file_path": "C:.storage\\core.config_entries"}) == "deny"
+
+
 if __name__ == "__main__":
     bledy = 0
     for nazwa, f in sorted(globals().items()):
