@@ -7,11 +7,13 @@ pliki zasad. Źródło panelu, testy, procedura wdrożenia i zespół agentów s
 `home-assistant-bibice` (`CLAUDE.md` i `GEMINI.md` tam, sekcje „Panel Ivellios v3” i
 „Panel: polecenia Darka”). Pracuj z tamtego repo; tu tylko kopiujesz gotowy `.enc`.
 
-- **Wydanie panelu** to commit z samym `ivellios-panel-v3.enc` i push prosto na `main`. Tylko na
-  polecenie Darka („wdróż panel”) i po jego „OK” dla `git status` oraz
-  `git diff --stat origin/main..HEAD` (wszystkie niewypchnięte commity razem: ma być jeden plik
-  `.enc`). Hook strażnika pyta wtedy o zgodę; push `main` doklejony do
-  innych poleceń blokuje.
+- **Wydanie panelu** to commit z samym `ivellios-panel-v3.enc` i push prosto na `main` (w wątku w
+  chmurze na gałąź tego wątku). Tylko po jednym „OK” Darka na całe wdrożenie; kiedy jest nim samo
+  polecenie „wdróż panel”, mówi `GEMINI.md` repo `home-assistant-bibice`. Przed pushem uruchom
+  opisaną tam kontrolę: jeden commit ponad `origin/main` (w wątku w chmurze: jeden niewypchnięty),
+  w nim tylko `.enc` z nagłówkiem `IVP1`, opis bez danych domu.
+  Cokolwiek innego: nie pushuj i powiedz Darkowi. Hook strażnika pyta przy pushu o zgodę; push
+  `main` doklejony do innych poleceń blokuje.
 - **Każda inna zmiana** (README, GEMINI.md, CLAUDE.md, `.claude/`, `.github/`) idzie przez
   gałąź i PR, a scala ją Darek. Recenzja: `agy` przez `hc`, a przy zmianie hooka, ustawień albo
   CI także Copilot (polecenia w `CLAUDE.md` repo `home-assistant-bibice`, „Praca zespołowa”;
