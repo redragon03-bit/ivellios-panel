@@ -15,9 +15,9 @@ pliki zasad. Źródło panelu, testy, procedura wdrożenia i zespół agentów s
   Cokolwiek innego: nie pushuj i powiedz Darkowi. Hook strażnika pyta przy pushu o zgodę; push
   `main` doklejony do innych poleceń blokuje.
 - **Każda inna zmiana** (README, GEMINI.md, CLAUDE.md, `.claude/`, `.github/`) idzie przez
-  gałąź i PR, a scala ją Darek. Recenzja: `agy` przez `hc`, a przy zmianie hooka, ustawień albo
-  CI także Copilot (polecenia w `CLAUDE.md` repo `home-assistant-bibice`, „Praca zespołowa”;
-  `--cwd` na to repo, raporty w `ha-review/<zadanie>/`).
+  gałąź i PR, a scala ją Darek. Kontrola przed pushem gałęzi (push jest od razu publiczny): role
+  `audytor` i `audytor-bezpieczenstwa` z repo `home-assistant-bibice`, a przy zmianie hooka, ustawień
+  albo CI także `straznik-weryfikacji` (tabela „Który agent i skill” w `CLAUDE.md` tamtego repo).
 - **Nigdy** nie dodawaj tu jawnego `.js`, `.map`, źródeł, zrzutów, plików `.b64` (rzut domu),
   tokenów, adresów ani nazw domowników. CI (`.github/workflows/tylko-enc.yml`) zaczerwieni się,
   gdy w repo pojawi się inny plik albo `.enc` nie będzie zaszyfrowany (nagłówek `IVP1`). Czerwony
