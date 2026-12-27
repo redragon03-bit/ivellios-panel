@@ -11,7 +11,7 @@ Dostaje na stdin JSON z nazwą narzędzia i jego argumentami. Odpowiada:
           tokeny), klucz API w argumentach dowolnego narzędzia; agent musi zapytać Darka,
 - ask   - krok wymagający zgody Darka (Claude Code pyta człowieka): każda zmiana w live HA
           (zapis, usługa, restart, exec_command), push, scalenie PR, wydanie panelu,
-          zmiana hooków, ustawień i ról agentów, odczyt dodatków HA (ich opcje to hasła),
+          zmiana hooków, ustawień, ról agentów i decyzji (ADR), odczyt dodatków HA (ich opcje to hasła),
           zapis w publicznym ivellios-panel czegokolwiek poza ivellios-panel-v3.enc,
           wartość wyglądająca na hasło przy nazwie opcji,
 - nic   - zwykła praca, przepuszczamy.
@@ -234,7 +234,8 @@ ZASADY_AGENTOW = (
     r"(\.claude([/\\]+(hooks|agents|skills|settings|commands|rules|agy-[\w.-]*\.json)"
     r"|(?=[\"'\s]|$))"
     r"|\b(CLAUDE|GEMINI)\.md\b|\.git[/\\]+(config|hooks|worktrees[/\\]+[^/\\\s]+[/\\]+config)\b"
-    r"|\.github[/\\]+(workflows|hooks|copilot-instructions\.md)\b|\.gemini[/\\])"
+    r"|\.github[/\\]+(workflows|hooks|context|copilot-instructions\.md)\b|\.gemini[/\\]"
+    r"|\bdocs[/\\]+adr(?![\w-])|\bagent-permissions\.txt\b)"
 )
 # Interpreter z kodem w poleceniu: python -c / -Ic, python - << EOF, node -e / -p / --eval
 INTERPRETER = (
@@ -263,12 +264,12 @@ PYTAJ_BASH = [
         r"\bren\b|\brni\b|\bni\b|\bsc\b|\bac\b|\bpatch\b|\btar\b|\bunzip\b|"
         r"\bgit(\.exe)?\b[^|;&\n]*\s(checkout|restore|apply|mv|rm)\b|WriteAll(Text|Bytes|Lines)\b)"
         r"[^|;&\n]*" + ZASADY_AGENTOW,
-        "zmiana zasad agentów (hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, CI, konfiguracja gita)",
+        "zmiana zasad agentów (hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, ADR, kontekst, CI, konfiguracja gita)",
     ),
     # Interpreter z kodem w poleceniu (python -c, node -e): kod w cudzysłowie ma średniki
     (
         r"(?s)" + INTERPRETER + r"(?=.*" + ZAPIS_W_KODZIE + r").*" + ZASADY_AGENTOW,
-        "zmiana zasad agentów przez interpreter (hooki, ustawienia, role, CLAUDE.md, GEMINI.md, CI)",
+        "zmiana zasad agentów przez interpreter (hooki, ustawienia, role, CLAUDE.md, GEMINI.md, ADR, kontekst, CI)",
     ),
     # git config zapisuje .git/config (np. alias albo core.hooksPath); odczyt przepuszczamy
     (
@@ -288,13 +289,15 @@ PLIKOWE = {
     "view", "edit", "create", "apply_patch", "rg", "grep", "glob",
 }
 ZAPISUJACE = {"Edit", "Write", "NotebookEdit", "edit", "create", "apply_patch"}
-# Zasady agentów: hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, CI oraz
-# konfiguracja i hooki gita (alias albo core.hooksPath mogą obejść strażnika).
+# Zasady agentów: hooki, ustawienia, role, skille, CLAUDE.md, GEMINI.md, CI, decyzje (ADR),
+# kontekst agentów (agent-permissions.txt wyłącza pytania hooka kitu) oraz konfiguracja
+# i hooki gita (alias albo core.hooksPath mogą obejść strażnika).
 PLIK_CHRONIONY = re.compile(
     r"(^|[/:])(\.claude/+(hooks/|agents/|skills/|commands/|rules/|settings[^/]*\.json$"
     r"|agy-[^/]*\.json$)"
     r"|CLAUDE\.md$|GEMINI\.md$|\.gemini/"
-    r"|\.github/+(workflows/|hooks/|copilot-instructions\.md$)"
+    r"|\.github/+(workflows/|hooks/|context/|copilot-instructions\.md$)"
+    r"|docs/+adr/"
     r"|\.git/+(config$|hooks/|worktrees/[^/]+/config$))",
     re.IGNORECASE,
 )
@@ -622,7 +625,8 @@ def sprawdz(dane):
                 if PLIK_CHRONIONY.search(sciezka):
                     return (
                         "ask",
-                        "Zmiana hooków, ustawień, ról agentów albo CI wymaga zgody Darka.",
+                        "Zmiana hooków, ustawień, ról agentów, decyzji (ADR), kontekstu albo CI "
+                        "wymaga zgody Darka.",
                     )
             w_panelu = bool(CWD_PANEL.search(cwd.replace("\\", "/").rstrip()))
             for sciezka in lista:

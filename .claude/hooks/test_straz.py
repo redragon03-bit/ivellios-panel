@@ -701,6 +701,34 @@ def test_obejscia_zasad_agentow_pytaja():
         assert bash(cmd) == "ask", cmd
 
 
+def test_decyzje_i_kontekst_agentow_pytaja():
+    for sciezka in [
+        "docs/adr/ADR-002-zapis-w-ha-po-zgodzie.md",
+        "docs/adr/index.md",
+        ".github/context/operations.md",
+        ".github/context/agent-permissions.txt",
+        r"C:\projekty\home-assistant-bibice\docs\adr\index.md",
+    ]:
+        assert decyzja("Write", {"file_path": sciezka, "content": ""}) == "ask", sciezka
+        assert decyzja("Read", {"file_path": sciezka}) is None, sciezka
+    for cmd in [
+        "echo x > .github/context/agent-permissions.txt",
+        "cp x.md docs/adr/ADR-008-x.md",
+        "sed -i s/Proposed/Accepted/ docs/adr/index.md",
+        "Set-Content docs\\adr\\index.md 'x'",
+        "git rm docs/adr/index.md",
+        "mv docs/adr x",
+        "cd .github/context && echo x > agent-permissions.txt",
+        "python3 -c \"open('docs/adr/index.md','w').write('')\"",
+    ]:
+        assert bash(cmd) == "ask", cmd
+    # odczyt i sąsiednie pliki bez pytania
+    for cmd in ["cat docs/adr/index.md", "grep -rn Rule docs/adr", "cp a.md docs/adres.md", "git checkout -b docs/adr-008"]:
+        assert bash(cmd) is None, cmd
+    assert decyzja("Write", {"file_path": "docs/inne.md", "content": ""}) is None
+    assert decyzja("Write", {"file_path": "dokumenty/dziennik-live-ha.md", "content": ""}) is None
+
+
 def test_obejscia_zmiennych_srodowiska():
     for cmd in [
         "env --unset=HOME",
